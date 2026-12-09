@@ -53,6 +53,7 @@ from app.agents.connect_on_use import OwnAccountGap, ServiceOutcome
 from app.agents.mcp import (
     AuthorityChecked,
     LeftOutOnClash,
+    McpHttpRefused,
     McpServerSpec,
     McpSourceIdentity,
     McpToolInfo,
@@ -62,6 +63,7 @@ from app.agents.mcp import (
     prefix_collisions,
     probe_error_message,
     probe_mcp_server,
+    probe_refusal,
     probe_toolsets,
     tool_prefix,
     validate_mcp_url,
@@ -2933,12 +2935,14 @@ class UnavailableUnreachableServer:
 
     `held_by` names another binding that answered under the same tool prefix:
     those tools are attached, so the model is told whose they are rather than
-    that the prefix has none.
+    that the prefix has none. `refusal` is set when the probe was refused with
+    401, 403 or 429, so the model can say what to do rather than to try again.
     """
 
     server: str
     binding: str
     held_by: str | None = None
+    refusal: McpHttpRefused | None = None
 
 
 # A binding a turn could not honour: a personal one with nobody or nothing to
@@ -3233,7 +3237,10 @@ async def build_toolsets_for_agent(
             continue
         unavailable.append(
             UnavailableUnreachableServer(
-                server=spec.name, binding=bindings[id(spec)], held_by=holder
+                server=spec.name,
+                binding=bindings[id(spec)],
+                held_by=holder,
+                refusal=probe_refusal(spec),
             )
         )
     toolsets: list[Any] = []

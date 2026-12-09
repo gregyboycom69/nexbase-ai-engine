@@ -2858,7 +2858,9 @@ def _binding_gap_briefing(
             "under one name, which the agent's author resolves by renaming one connection."
         )
     if isinstance(gap, UnavailableUnreachableServer):
-        return unreachable_briefing(gap.server, binding=gap.binding, held_by=gap.held_by)
+        return unreachable_briefing(
+            gap.server, binding=gap.binding, held_by=gap.held_by, refusal=gap.refusal
+        )
     return _personal_gap_briefing(personal_service_gap(gap), surface, sender_present=sender_present)
 
 
