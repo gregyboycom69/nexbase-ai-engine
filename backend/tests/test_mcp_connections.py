@@ -1147,6 +1147,56 @@ class TestProbeErrors:
 
         assert budgets == [0.05]
 
+    @staticmethod
+    def _answering(monkeypatch, response: httpx2.Response) -> None:
+        """Route the streamable client to a server that answers every request with *response*."""
+        import mcp.client.streamable_http as streamable
+
+        def client(*, headers=None, timeout=None, **_):
+            return httpx2.AsyncClient(
+                headers=headers, timeout=timeout, transport=httpx2.MockTransport(lambda _: response)
+            )
+
+        monkeypatch.setattr(streamable, "create_mcp_http_client", client)
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize(
+        ("status", "headers", "sentence"),
+        [
+            (401, {"WWW-Authenticate": "Bearer"}, r"refused the token \(HTTP 401\)"),
+            (403, {}, r"refused access \(HTTP 403\)"),
+            (
+                429,
+                {"Retry-After": "30"},
+                r"rate limit was reached \(HTTP 429\)\. Try again in 30 seconds",
+            ),
+            (
+                429,
+                {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"},
+                r"\(HTTP 429\)\. Try again in a minute",
+            ),
+        ],
+    )
+    async def test_a_refusal_names_its_status_and_what_to_do(
+        self, monkeypatch, status, headers, sentence
+    ):
+        """The SDK turns these into "Server returned an error response"; the person
+        who pasted the key needs to know whether to replace it or wait."""
+        body = {"error": {"code": "unauthorized", "message": "no"}}
+        self._answering(monkeypatch, httpx2.Response(status, headers=headers, json=body))
+
+        with pytest.raises(McpProbeError, match=sentence) as raised:
+            await probe_mcp_server("https://example.com/mcp", {"Authorization": "Bearer secret-x"})
+
+        assert "secret-x" not in str(raised.value)
+
+    @pytest.mark.anyio
+    async def test_another_error_status_keeps_the_sdks_sentence(self, monkeypatch):
+        self._answering(monkeypatch, httpx2.Response(500, text="down"))
+
+        with pytest.raises(McpProbeError, match="Server returned an error response"):
+            await probe_mcp_server("https://example.com/mcp")
+
     def test_a_connect_timeout_names_the_connect_budget(self):
         message = probe_error_message(httpx2.ConnectTimeout("no route"))
 
