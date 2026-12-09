@@ -19,6 +19,13 @@ Two things are versioned separately from this file and worth knowing about:
 
 ## [Unreleased]
 
+### Fixed
+
+- Testing an MCP connection, and a workflow's MCP call step, now say why a server
+  refused: a token that is wrong, revoked or expired (401), an account without
+  access (403), or a rate limit with how long to wait (429). The MCP SDK reported
+  all three as "Server returned an error response".
+
 ## [1.87.1] - 2026-11-21
 
 ### Changed

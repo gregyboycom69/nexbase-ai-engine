@@ -134,6 +134,65 @@ class McpProbeError(Exception):
     """
 
 
+# The HTTP answers a person can act on: a credential to replace, an account that
+# may not use the server, a rate limit to wait out.
+_REFUSED_STATUSES = frozenset({401, 403, 429})
+
+
+class McpHttpRefused(Exception):
+    """The server refused a request at the HTTP layer, with a status a person can act on.
+
+    The MCP SDK answers a 401, 403 or 429 to a request with a JSON-RPC
+    "Server returned an error response" and drops the status (mcp 2.3,
+    `streamable_http`), which tells the person who pasted a key nothing. The
+    transport reads the status off the response itself and raises this instead.
+    """
+
+    def __init__(self, status: int, retry_after: int | None) -> None:
+        self.status = status
+        self.retry_after = retry_after
+        super().__init__(_refusal_sentence(status, retry_after))
+
+
+def _refusal_sentence(status: int, retry_after: int | None) -> str:
+    if status == 401:
+        return (
+            "The server refused the token (HTTP 401): it is wrong, revoked or expired. "
+            "Paste a new one in the connection's Edit dialog."
+        )
+    if status == 403:
+        return (
+            "The server accepted the token but refused access (HTTP 403): the account "
+            "behind it may not use this server."
+        )
+    wait = f"in {retry_after} seconds" if retry_after is not None else "in a minute"
+    return f"The server's rate limit was reached (HTTP 429). Try again {wait}."
+
+
+def _retry_after_seconds(value: str | None) -> int | None:
+    """`Retry-After` in seconds; the HTTP-date form is read as unknown."""
+    if value is None or not value.strip().isdigit():
+        return None
+    return int(value.strip())
+
+
+@dataclass
+class _RefusalSeen:
+    """The last refusal the server answered with, recorded by a response hook.
+
+    A hook that raised would fail inside the SDK's request task, which logs the
+    error and leaves the caller waiting out its timeout; recording is all it does.
+    """
+
+    status: int | None = None
+    retry_after: int | None = None
+
+    async def record(self, response: httpx2.Response) -> None:
+        if response.status_code in _REFUSED_STATUSES:
+            self.status = response.status_code
+            self.retry_after = _retry_after_seconds(response.headers.get("retry-after"))
+
+
 async def validate_mcp_url(url: str, *, honour_allowlist: bool = False) -> str:
     """SSRF-check a URL before we talk to it (same policy as webhooks).
 
@@ -328,6 +387,9 @@ async def _mcp_transport(
     which is the whole of what reaches a private MCP server - so the headers go
     into the client `create_mcp_http_client` builds, and the client is owned
     here so it closes with the transport (#1820).
+
+    A failure after the server answered 401, 403 or 429 is raised as
+    :class:`McpHttpRefused`, which keeps the status the SDK drops.
     """
     if infer_transport_type_from_url(url) == "sse":
         from mcp.client.sse import sse_client
@@ -341,11 +403,18 @@ async def _mcp_transport(
         from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
         limits = httpx2.Timeout(timeout, connect=CONNECT_TIMEOUT_SECS)
-        async with (
-            create_mcp_http_client(headers=headers or None, timeout=limits) as http_client,
-            streamable_http_client(url, http_client=http_client) as (read, write),
-        ):
-            yield read, write
+        refusal = _RefusalSeen()
+        try:
+            async with (
+                create_mcp_http_client(headers=headers or None, timeout=limits) as http_client,
+                streamable_http_client(url, http_client=http_client) as (read, write),
+            ):
+                http_client.event_hooks["response"].append(refusal.record)
+                yield read, write
+        except (Exception, BaseExceptionGroup) as exc:
+            if refusal.status is None or carries_base_exception(exc):
+                raise
+            raise McpHttpRefused(refusal.status, refusal.retry_after) from exc
 
 
 async def probe_mcp_server(
