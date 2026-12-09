@@ -26,7 +26,15 @@ import json
 import logging
 import re
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Self
@@ -117,6 +125,27 @@ def _note_answer(key: str) -> None:
     for stale in [k for k, at in _answered.items() if now - at >= ANSWERED_FOR]:
         del _answered[stale]
     _answered[key] = now
+    _refused.pop(key, None)
+
+
+_refused: dict[str, McpHttpRefused] = {}
+"""The HTTP refusal each server's last failed probe met, by :func:`_answer_key`. Process-local.
+
+Kept beside :data:`_answered` so the turn that drops a server can tell the model
+why: a token to replace is not a server to try again in a moment.
+"""
+
+
+def _note_refusal(key: str, refusal: McpHttpRefused | None) -> None:
+    if refusal is None:
+        _refused.pop(key, None)
+    else:
+        _refused[key] = refusal
+
+
+def probe_refusal(spec: McpServerSpec) -> McpHttpRefused | None:
+    """Why *spec*'s server refused its last probe, when it answered 401, 403 or 429."""
+    return _refused.get(_answer_key(spec))
 
 
 def _answered_recently(key: str) -> bool:
@@ -154,6 +183,10 @@ class McpHttpRefused(Exception):
         super().__init__(_refusal_sentence(status, retry_after))
 
 
+def _wait_phrase(retry_after: int | None) -> str:
+    return f"in {retry_after} seconds" if retry_after is not None else "in a minute"
+
+
 def _refusal_sentence(status: int, retry_after: int | None) -> str:
     if status == 401:
         return (
@@ -165,8 +198,7 @@ def _refusal_sentence(status: int, retry_after: int | None) -> str:
             "The server accepted the token but refused access (HTTP 403): the account "
             "behind it may not use this server."
         )
-    wait = f"in {retry_after} seconds" if retry_after is not None else "in a minute"
-    return f"The server's rate limit was reached (HTTP 429). Try again {wait}."
+    return f"The server's rate limit was reached (HTTP 429). Try again {_wait_phrase(retry_after)}."
 
 
 def _retry_after_seconds(value: str | None) -> int | None:
@@ -176,21 +208,52 @@ def _retry_after_seconds(value: str | None) -> int | None:
     return int(value.strip())
 
 
-@dataclass
-class _RefusalSeen:
-    """The last refusal the server answered with, recorded by a response hook.
+def http_refusal(exc: BaseException | None) -> McpHttpRefused | None:
+    """The HTTP refusal behind *exc*, through exception groups and causes, if there is one."""
+    if exc is None or isinstance(exc, McpHttpRefused):
+        return exc
+    if isinstance(exc, BaseExceptionGroup):
+        for inner in exc.exceptions:
+            if (found := http_refusal(inner)) is not None:
+                return found
+    return http_refusal(exc.__cause__)
 
-    A hook that raised would fail inside the SDK's request task, which logs the
-    error and leaves the caller waiting out its timeout; recording is all it does.
+
+class _RefusalSeen(httpx2.Auth):
+    """The refusal a server last answered with, noted as its answers pass.
+
+    Used two ways: as a response hook on the client the probe's transport owns,
+    and as the `auth` of a run's toolset, whose client FastMCP builds and closes
+    itself - an auth flow sees every answer and sends each request unchanged.
+    Noting is all it does: a hook that raised would fail inside the SDK's request
+    task, which logs the error and leaves the caller waiting out its timeout.
+
+    A successful answer clears the refusal, so it describes the latest answer;
+    `seen` counts refusals, so a caller can tell one arrived during its own call.
     """
 
-    status: int | None = None
-    retry_after: int | None = None
+    def __init__(self) -> None:
+        self.status: int | None = None
+        self.retry_after: int | None = None
+        self.seen = 0
 
-    async def record(self, response: httpx2.Response) -> None:
+    def note(self, response: httpx2.Response) -> None:
         if response.status_code in _REFUSED_STATUSES:
             self.status = response.status_code
             self.retry_after = _retry_after_seconds(response.headers.get("retry-after"))
+            self.seen += 1
+        elif response.is_success:
+            self.status = None
+
+    async def record(self, response: httpx2.Response) -> None:
+        self.note(response)
+
+    def auth_flow(self, request: httpx2.Request) -> Generator[httpx2.Request, httpx2.Response]:
+        response = yield request
+        self.note(response)
+
+    def refused(self) -> McpHttpRefused | None:
+        return None if self.status is None else McpHttpRefused(self.status, self.retry_after)
 
 
 async def validate_mcp_url(url: str, *, honour_allowlist: bool = False) -> str:
@@ -412,9 +475,10 @@ async def _mcp_transport(
                 http_client.event_hooks["response"].append(refusal.record)
                 yield read, write
         except (Exception, BaseExceptionGroup) as exc:
-            if refusal.status is None or carries_base_exception(exc):
+            refused = refusal.refused()
+            if refused is None or carries_base_exception(exc):
                 raise
-            raise McpHttpRefused(refusal.status, refusal.retry_after) from exc
+            raise refused from exc
 
 
 async def probe_mcp_server(
@@ -546,7 +610,7 @@ async def _platform_domain_result(
         return result
 
 
-def _make_toolset(spec: McpServerSpec) -> Any:
+def _make_toolset(spec: McpServerSpec, *, refusals: _RefusalSeen | None = None) -> Any:
     """Build a pydantic-ai toolset for one MCP server.
 
     Tools are prefixed with the connection name so two servers exposing the
@@ -561,6 +625,10 @@ def _make_toolset(spec: McpServerSpec) -> Any:
     Notion query the server refused twice took the conversation down, where the
     model reading the refusal could have fixed the query or said it could not.
     Repeats stay bounded by the run's step limit.
+
+    `refusals`, when given, goes in as the client's `auth`: it sends every request
+    unchanged and notes a 401, 403 or 429, which the SDK reports only as
+    "Server returned an error response".
     """
     prefix = tool_prefix(spec.name)
     # The in-process client carries the headers itself: the two are exclusive.
@@ -568,6 +636,7 @@ def _make_toolset(spec: McpServerSpec) -> Any:
         spec.url,
         headers=None if spec.in_process else spec.headers or None,
         http_client=_in_process_client(spec.headers) if spec.in_process else None,
+        auth=None if spec.in_process else refusals,
         id=f"mcp-{prefix}",
         init_timeout=PLATFORM_INIT_TIMEOUT_SECS if spec.in_process else CONNECT_TIMEOUT_SECS,
         tool_error_behavior="failed",
@@ -772,13 +841,22 @@ class ToolOrigins(WrapperToolset[Any]):
         return tools
 
 
-def unreachable_briefing(server: str, *, binding: str | None, held_by: str | None = None) -> str:
+def unreachable_briefing(
+    server: str,
+    *,
+    binding: str | None,
+    held_by: str | None = None,
+    refusal: McpHttpRefused | None = None,
+) -> str:
     """What the model is told about a bound server that did not answer this turn.
 
     Told nothing, the model reads the missing tools as an empty answer and
     reports "no data". The failure may be a timeout, a refused token or a
     protocol error, so the text promises neither that a retry works nor that it
     does not. `held_by` is another binding attached under the same prefix.
+
+    A `refusal` is the one case where the reason is known: a refused credential
+    is not fixed by trying again, and a rate limit says how long to wait.
     """
     named = f"{server} server ({binding})" if binding else f"{server} server"
     prefix = tool_prefix(server)
@@ -788,6 +866,22 @@ def unreachable_briefing(server: str, *, binding: str | None, held_by: str | Non
         else f"so it is not attached; the {prefix}_* tools that are attached belong to "
         f"{held_by}, and what they return comes from that account, not this one"
     )
+    unsaid = (
+        "Do not answer as though it returned nothing, and do not guess what it would have said."
+    )
+    if refusal is not None and refusal.status == 429:
+        return (
+            f"The {named} is not available this turn: it is limiting how often it may be "
+            f"called (HTTP 429), {attached}. If asked for anything that needs it, say the "
+            f"service is busy and to try again {_wait_phrase(refusal.retry_after)}. {unsaid}"
+        )
+    if refusal is not None:
+        return (
+            f"The {named} is not available this turn: it refused this agent's credential "
+            f"(HTTP {refusal.status}), {attached}. If asked for anything that needs it, say "
+            "the connection's credential was refused and must be replaced, or given access, "
+            f"in the connection's settings; trying again will not help. {unsaid}"
+        )
     return (
         f"The {named} is not available this turn: it did not answer, or refused the "
         f"connection, when the turn started, {attached}. If asked for anything that "
@@ -808,6 +902,7 @@ class ResilientMcpToolset[DepsT](WrapperToolset[DepsT]):
 
     name: str = ""
     key: str = ""
+    refusals: _RefusalSeen | None = None
     down: bool = field(default=False, init=False)
     _entries: list[bool] = field(default_factory=list, init=False)
 
@@ -870,7 +965,9 @@ class ResilientMcpToolset[DepsT](WrapperToolset[DepsT]):
                 return await super().get_instructions(ctx)
             except (Exception, BaseExceptionGroup) as error:
                 self._unavailable(error)
-        return unreachable_briefing(self.name, binding=None)
+        return unreachable_briefing(
+            self.name, binding=None, refusal=self.refusals.refused() if self.refusals else None
+        )
 
     async def call_tool(
         self,
@@ -879,17 +976,51 @@ class ResilientMcpToolset[DepsT](WrapperToolset[DepsT]):
         ctx: RunContext[DepsT],
         tool: ToolsetTool[DepsT],
     ) -> object:
+        before = self.refusals.seen if self.refusals else 0
         try:
             return await super().call_tool(name, tool_args, ctx, tool)
-        except ApprovalRequired, CallDeferred, ModelRetry, ToolFailed:
+        except ApprovalRequired, CallDeferred, ToolFailed:
             raise
+        except ModelRetry as retry:
+            # pydantic-ai reads a protocol error as one to retry, and the SDK reports
+            # a refusal as one: retried, a refused credential spends the tool's
+            # attempt and the error after it ends the run.
+            refusal = self._refused_since(before)
+            if refusal is None:
+                raise
+            self._unavailable(retry)
+            raise ToolFailed(self._refused_sentence(refusal)) from retry
         except (Exception, BaseExceptionGroup) as error:
+            refusal = self._refused_since(before)
             self._unavailable(error)
+            if refusal is not None:
+                raise ToolFailed(self._refused_sentence(refusal)) from error
             raise ToolFailed(
                 f"The {self.name} MCP request failed. Its outcome is unknown; do not "
                 "claim it succeeded or returned no data. Do not automatically repeat a "
                 "state-changing request: it may already have been accepted."
             ) from error
+
+    def _refused_since(self, before: int) -> McpHttpRefused | None:
+        """The refusal the server answered with after *before*, if one arrived."""
+        if self.refusals is None or self.refusals.seen == before:
+            return None
+        return self.refusals.refused()
+
+    def _refused_sentence(self, refusal: McpHttpRefused) -> str:
+        off = "so the request was refused and its tools are off for the rest of this turn"
+        if refusal.status == 429:
+            return (
+                f"The {self.name} MCP server is limiting how often it may be called "
+                f"(HTTP 429), {off}. Tell the person to try again "
+                f"{_wait_phrase(refusal.retry_after)}. Do not claim it returned data."
+            )
+        return (
+            f"The {self.name} MCP server refused this agent's credential (HTTP "
+            f"{refusal.status}), {off}. Tell the person the connection's credential must be "
+            "replaced, or given access, in its settings; trying again will not help. Do not "
+            "claim it returned data."
+        )
 
 
 @dataclass
@@ -1035,6 +1166,14 @@ def _dedupe_by_prefix(specs: list[McpServerSpec]) -> list[McpServerSpec]:
     return [spec for spec in specs if id(spec) not in losers]
 
 
+def _resilient(spec: McpServerSpec, key: str) -> ResilientMcpToolset[Any]:
+    """*spec*'s toolset, noting refusals unless it is this process's own server."""
+    refusals = None if spec.in_process else _RefusalSeen()
+    return ResilientMcpToolset(
+        _make_toolset(spec, refusals=refusals), name=spec.name, key=key, refusals=refusals
+    )
+
+
 async def probe_toolsets(specs: list[McpServerSpec]) -> list[tuple[McpServerSpec, Any | None]]:
     """Every spec paired with its toolset, or `None` where its probe failed.
 
@@ -1046,19 +1185,18 @@ async def probe_toolsets(specs: list[McpServerSpec]) -> list[tuple[McpServerSpec
 
     async def _try(spec: McpServerSpec) -> Any | None:
         key = _answer_key(spec)
-        if spec.in_process:
-            return ResilientMcpToolset(_make_toolset(spec), name=spec.name, key=key)
-        if _answered_recently(key):
-            return ResilientMcpToolset(_make_toolset(spec), name=spec.name, key=key)
+        if spec.in_process or _answered_recently(key):
+            return _resilient(spec, key)
         try:
             await probe_mcp_server(spec.url, spec.headers)
         except Exception as exc:
             logger.warning(
                 "Skipping MCP server %r for this turn: %s", spec.name, probe_error_message(exc)
             )
+            _note_refusal(key, http_refusal(exc))
             return None
         _note_answer(key)
-        return ResilientMcpToolset(_make_toolset(spec), name=spec.name, key=key)
+        return _resilient(spec, key)
 
     results = await asyncio.gather(*(_try(spec) for spec in specs))
     return list(zip(specs, results, strict=True))

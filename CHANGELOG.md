@@ -25,6 +25,10 @@ Two things are versioned separately from this file and worth knowing about:
   refused: a token that is wrong, revoked or expired (401), an account without
   access (403), or a rate limit with how long to wait (429). The MCP SDK reported
   all three as "Server returned an error response".
+- In agent chats, an MCP server that refuses the agent's credential (401, 403) or
+  rate limits it (429) is now reported with that reason: the model tells the person
+  the credential must be replaced, or how long to wait, instead of retrying the
+  call - a retry that, refused again, ended the run.
 
 ## [1.87.1] - 2026-11-21
 
